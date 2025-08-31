@@ -1,0 +1,242 @@
+# batch_animate_leader_follower_recursive.py
+import os
+import sys
+from pathlib import Path
+import pandas as pd
+import matplotlib
+matplotlib.use("Agg")  # safe for headless runs/headless servers
+import matplotlib.pyplot as plt
+import matplotlib.patches as patches
+import matplotlib.animation as animation
+
+# ========= CONFIG =========
+INPUT_DIR  = r"C:\Users\HP\Desktop\Platoons\Class_Car\Shifted Trajectory csvs"
+OUTPUT_DIR = r"C:\Users\HP\Desktop\Platoons\Class_Car\shifted traj LEader follower\Video with liens 25fps"
+X_COL = "X_Smt"           # across the road
+Y_COL = "Y_Smt"           # along the road (already shifted, min=0)
+T_COL = "Time"
+VID_COL = "VehicleID"
+FRAME_STEP = 10           # use every nth timestamp to speed up (e.g., 10)
+RECT_HEIGHT = 1.0         # visual height of box (m) along Y
+FPS = 25                  # output video fps
+DPI = 150                 # video dpi
+OVERWRITE = False         # set True to re-render even if output exists
+# ==========================
+
+# Widths (m) and colors by inferred class
+VEHICLE_WIDTHS = {
+    "Bike": 0.8,
+    "Auto": 1.3,
+    "Car" : 1.8,  # includes NMV_*
+    "LCV" : 2.2,
+}
+VEHICLE_COLORS = {
+    "Bike": "#66c2a5",
+    "Auto": "#fc8d62",
+    "Car" : "#8da0cb",
+    "LCV" : "#e78ac3",
+}
+
+def get_vehicle_category(vid: str) -> str:
+    vid = str(vid)
+    if "Bike" in vid:
+        return "Bike"
+    if "Auto" in vid:
+        return "Auto"
+    if "LCV" in vid:
+        return "LCV"
+    if "NMV" in vid:      # per requirement, NMV_* is a Car
+        return "Car"
+    if "Car" in vid:
+        return "Car"
+    return "Car"
+
+def animate_one_csv(csv_path: Path, out_path: Path) -> dict:
+    try:
+        df = pd.read_csv(csv_path)
+    except Exception as e:
+        return {"file": str(csv_path), "status": "read_error", "detail": str(e)}
+
+    # Basic validation
+    for col in (VID_COL, T_COL, X_COL, Y_COL):
+        if col not in df.columns:
+            return {"file": str(csv_path), "status": "missing_column", "detail": f"Missing column: {col}"}
+
+    # Clean and sort
+    df = df.dropna(subset=[VID_COL, T_COL, X_COL, Y_COL]).copy()
+    if df.empty:
+        return {"file": str(csv_path), "status": "empty", "detail": "No usable rows after dropping NA."}
+    df = df.sort_values(T_COL)
+
+    # Group by vehicle
+    vehicle_groups = {vid: g for vid, g in df.groupby(VID_COL)}
+
+    # Times & sampling
+    times = sorted(df[T_COL].unique())
+    if not times:
+        return {"file": str(csv_path), "status": "no_times", "detail": "No distinct Time values."}
+    times_sampled = times[::max(1, FRAME_STEP)]
+    if not times_sampled:
+        times_sampled = times
+
+    # Figure/axes
+    fig, ax = plt.subplots(figsize=(8, 10))
+
+    lines = {}
+    rects = {}
+    labels = {}
+
+    # Pre-create artists per vehicle
+    for vid, g in vehicle_groups.items():
+        (line,) = ax.plot([], [], alpha=0.7, lw=1.5, label=vid)
+
+        cat = get_vehicle_category(vid)
+        width = VEHICLE_WIDTHS.get(cat, 1.8)
+        face = VEHICLE_COLORS.get(cat, "#aaaaaa")
+
+        rect = patches.Rectangle((0, 0), width, RECT_HEIGHT,
+                                 linewidth=1, edgecolor='black',
+                                 facecolor=face, alpha=0.6, visible=False)
+        ax.add_patch(rect)
+
+        label = ax.text(0, 0, vid, ha='center', va='center',
+                        fontsize=6, color='black', visible=False)
+
+        lines[vid] = line
+        rects[vid] = (rect, width)
+        labels[vid] = label
+
+    # Axis limits with padding
+    x_min, x_max = df[X_COL].min(), df[X_COL].max()
+    y_min, y_max = df[Y_COL].min(), df[Y_COL].max()
+    x_pad = max(2, 0.05 * (x_max - x_min if x_max > x_min else 1))
+    y_pad = max(2, 0.05 * (y_max - y_min if y_max > y_min else 1))
+    ax.set_xlim(x_min - x_pad, x_max + x_pad)
+    ax.set_ylim(y_min - y_pad, y_max + y_pad)
+
+    ax.set_xlabel(f"{X_COL} (Across the Road)")
+    ax.set_ylabel(f"{Y_COL} (Along the Road)")
+    ax.set_title("Animated Leader–Follower (Vehicle IDs with Widths)")
+    ax.grid(True, alpha=0.3)
+
+    # Keep legend outside if not too many vehicles; otherwise comment out
+    try:
+        ax.legend(bbox_to_anchor=(1.05, 1), loc='upper left', fontsize='small')
+    except Exception:
+        pass
+
+    def init():
+        for vid in lines:
+            lines[vid].set_data([], [])
+            rects[vid][0].set_visible(False)
+            labels[vid].set_visible(False)
+        return list(lines.values()) + [r[0] for r in rects.values()] + list(labels.values())
+
+    def update(frame_idx):
+        t = times_sampled[frame_idx]
+        for vid, g in vehicle_groups.items():
+            g_t = g[g[T_COL] <= t]
+            if len(g_t) > 0:
+                lines[vid].set_data(g_t[X_COL], g_t[Y_COL])
+                x_last, y_last = g_t[X_COL].iloc[-1], g_t[Y_COL].iloc[-1]
+                rect, width = rects[vid]
+                rect.set_xy((x_last - width/2, y_last - RECT_HEIGHT/2))
+                rect.set_visible(True)
+                labels[vid].set_position((x_last, y_last))
+                labels[vid].set_visible(True)
+            else:
+                rects[vid][0].set_visible(False)
+                labels[vid].set_visible(False)
+        return list(lines.values()) + [r[0] for r in rects.values()] + list(labels.values())
+
+    ani = animation.FuncAnimation(
+        fig, update, frames=len(times_sampled),
+        init_func=init, blit=True, interval=120
+    )
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    plt.close(fig)  # avoid inline display
+
+    # Save MP4 via ffmpeg; fall back to GIF if ffmpeg missing
+    try:
+        ani.save(str(out_path), fps=FPS, dpi=DPI)
+        status = "ok"
+        detail = "mp4"
+        out_final = out_path
+    except Exception as e:
+        try:
+            gif_path = out_path.with_suffix(".gif")
+            ani.save(str(gif_path), writer=animation.PillowWriter(fps=FPS))
+            status = "ok_gif"
+            detail = f"gif (ffmpeg issue: {e})"
+            out_final = gif_path
+        except Exception as e2:
+            status = "save_error"
+            detail = f"mp4+gif failed: {e} | {e2}"
+            out_final = None
+
+    return {
+        "file": str(csv_path),
+        "status": status,
+        "output": str(out_final) if out_final else "",
+        "detail": detail
+    }
+
+def gather_csvs_recursive(root_in: Path):
+    """Iteratively walk all subfolders and yield CSV Paths."""
+    # Using os.walk for memory-friendly iteration
+    for dirpath, _, filenames in os.walk(root_in):
+        for fn in filenames:
+            if fn.lower().endswith(".csv"):
+                yield Path(dirpath) / fn
+
+def main():
+    in_root = Path(INPUT_DIR)
+    out_root = Path(OUTPUT_DIR)
+
+    if not in_root.is_dir():
+        print(f"❌ Input directory not found:\n{in_root}")
+        sys.exit(1)
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    csv_files = list(gather_csvs_recursive(in_root))
+    if not csv_files:
+        print(f"⚠️  No CSV files found under:\n{in_root}")
+        sys.exit(0)
+
+    results = []
+    total = len(csv_files)
+    print(f"🔎 Found {total} CSV file(s) under {in_root}")
+
+    for idx, csv_path in enumerate(csv_files, start=1):
+        # Mirror the relative path inside OUTPUT_DIR
+        rel = csv_path.relative_to(in_root)
+        out_path = (out_root / rel).with_suffix(".mp4")
+
+        if out_path.exists() and not OVERWRITE:
+            results.append({"file": str(csv_path), "status": "skipped_exists", "output": str(out_path), "detail": "Already rendered"})
+            print(f"[{idx}/{total}] ⏭️  {csv_path} → exists, skipping (set OVERWRITE=True to re-render)")
+            continue
+
+        print(f"[{idx}/{total}] 🎬 {csv_path}")
+        res = animate_one_csv(csv_path, out_path)
+        results.append(res)
+        if res["status"].startswith("ok"):
+            print(f"    ✅ → {res['output']} [{res['detail']}]")
+        else:
+            print(f"    ⛔ → {res['status']} | {res.get('detail','')}")
+
+    # Summary CSV at root of OUTPUT_DIR
+    summary_path = out_root / "_animation_summary.csv"
+    try:
+        pd.DataFrame(results).to_csv(summary_path, index=False)
+        print(f"\n📝 Summary written to: {summary_path}")
+    except Exception as e:
+        print(f"\n⚠️  Could not write summary CSV: {e}")
+
+    ok = sum(1 for r in results if r["status"].startswith("ok"))
+    skipped = sum(1 for r in results if r["status"] == "skipped_exists")
+    print(f"\nDone. Success: {ok} / {total} | Skipped (exists): {skipped} | Output root: {out_root}")
+
+if __name__ == "__main__":
+    main()
